@@ -465,3 +465,110 @@ def test_other_runtime_errors_in_a_probe_are_not_swallowed(monkeypatch) -> None:
     monkeypatch.setattr(fp, "_random_like", broken)
     with pytest.raises(RuntimeError, match="some other failure"):
         fp._equal_on_random_operands(x, conv.weight, lambda a, w: a, lambda a, w: a, lambda a: a)
+
+
+def _causal_conv(out_channels: int = 2, bias: float = 0.0) -> nn.Module:
+    conv = fp.WanCausalConv3d(2, out_channels, 3, padding=1)
+    conv.weight.data.copy_(torch.randint(-2, 3, conv.weight.shape, generator=torch.Generator().manual_seed(0)))
+    conv.bias.data.fill_(bias)
+    return conv
+
+
+def _count_probes(monkeypatch) -> list[tuple]:
+    calls: list[tuple] = []
+    original = fp._equal_on_random_operands
+
+    def counting(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(fp, "_equal_on_random_operands", counting)
+    return calls
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("deferrable", [True, False])
+def test_probe_leaves_out_a_deferrable_bias(cpu_assembly, monkeypatch, deferrable: bool) -> None:
+    """Only the probe drops a bias the backend adds after rounding; the real convolution keeps it."""
+    monkeypatch.setattr(fp, "_may_defer_conv_bias", lambda owner, x: deferrable)
+    conv = _causal_conv(bias=3.0)
+    x = torch.randint(-2, 3, (1, 2, 1, 3, 4)).float()
+    expected = fp.WanCausalConv3d.forward(conv, x)
+    conv3d = torch.nn.functional.conv3d
+    biases = []
+
+    def recording(x, weight, bias, stride, padding, dilation, groups):
+        biases.append(bias)
+        return conv3d(x, weight, bias, stride, padding, dilation, groups)
+
+    monkeypatch.setattr(fp.F, "conv3d", recording)
+    output = fp._run_cached_causal_conv(conv, x, [None], 0)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    probe_biases, real_bias = biases[:-1], biases[-1]
+    assert len(probe_biases) == 2 * 8  # both formulations, every trial
+    assert all((b is None) if deferrable else (b is conv.bias) for b in probe_biases)
+    assert real_bias is conv.bias
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("deferrable", [True, False])
+def test_same_geometry_convs_share_a_bias_free_verdict(cpu_assembly, monkeypatch, deferrable: bool) -> None:
+    monkeypatch.setattr(fp, "_may_defer_conv_bias", lambda owner, x: deferrable)
+    monkeypatch.setattr(fp, "_SPATIAL_PAD_VERDICTS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(fp, "_SHARED_VERDICTS", weakref.WeakKeyDictionary())
+    cfg = fp.FastPathConfig()
+    same = [_causal_conv(bias=b) for b in (0.0, 1.0, -2.0)]  # same geometry, different biases
+    wider = _causal_conv(out_channels=4)
+    for conv in [*same, wider]:
+        setattr(conv, fp.CFG_ATTR, cfg)
+    alone = _causal_conv()  # not part of an installation
+    calls = _count_probes(monkeypatch)
+    x = torch.randint(-2, 3, (1, 2, 1, 3, 4)).float()
+
+    for conv in same:
+        expected = fp.WanCausalConv3d.forward(conv, x)
+        torch.testing.assert_close(fp._run_cached_causal_conv(conv, x, [None], 0), expected, rtol=0, atol=0)
+    assert len(calls) == (1 if deferrable else len(same))
+    assert all(fp._SPATIAL_PAD_VERDICTS[conv] for conv in same)  # every module still records its verdict
+
+    fp._run_cached_causal_conv(wider, x, [None], 0)
+    fp._run_cached_causal_conv(alone, x, [None], 0)
+    assert len(calls) == (1 if deferrable else len(same)) + 2  # other geometry, and no installation, probe again
+    fp._run_cached_causal_conv(same[0], torch.randint(-2, 3, (1, 2, 1, 3, 5)).float(), [None], 0)
+    assert len(calls) == (1 if deferrable else len(same)) + 3  # a new shape probes again
+
+
+@torch.no_grad()
+def test_shared_rejection_is_reused(cpu_assembly, monkeypatch) -> None:
+    monkeypatch.setattr(fp, "_may_defer_conv_bias", lambda owner, x: True)
+    monkeypatch.setattr(fp, "_SPATIAL_PAD_VERDICTS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(fp, "_SHARED_VERDICTS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(fp, "_equal_on_random_operands", lambda *args: False)
+    cfg = fp.FastPathConfig()
+    first, second = _causal_conv(bias=1.0), _causal_conv(bias=5.0)
+    for conv in (first, second):
+        setattr(conv, fp.CFG_ATTR, cfg)
+    x = torch.randint(-2, 3, (1, 2, 1, 3, 4)).float()
+    fp._run_cached_causal_conv(first, x, [None], 0)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", lambda *args: pytest.fail("shared verdict not reused"))
+    expected = fp.WanCausalConv3d.forward(second, x)
+    torch.testing.assert_close(fp._run_cached_causal_conv(second, x, [None], 0), expected, rtol=0, atol=0)
+    assert list(fp._SPATIAL_PAD_VERDICTS[second].values()) == [False]
+
+
+def test_shared_verdicts_are_bounded_and_released_with_the_installation(monkeypatch) -> None:
+    monkeypatch.setattr(fp, "_SHARED_VERDICTS", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(fp, "_MAX_VERDICTS_PER_CONV", 4)
+    monkeypatch.setattr(fp, "_equal_on_random_operands", lambda *args: True)
+    cfg = fp.FastPathConfig(channels_last=True)  # a distinct installation config
+    conv = _causal_conv()
+    setattr(conv, fp.CFG_ATTR, cfg)
+    for width in range(6):
+        template = torch.empty(1, 2, 3, 5, width + 3, device="meta")
+        assert fp._probe_verdict(conv, ("kind",), (width,), None, template, None, None, None) is True
+    assert len(fp._SHARED_VERDICTS[cfg]) == 4
+    cfg_ref = weakref.ref(cfg)
+    del cfg, conv
+    gc.collect()
+    assert cfg_ref() is None
+    assert len(fp._SHARED_VERDICTS) == 0

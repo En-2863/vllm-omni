@@ -292,6 +292,17 @@ spatial-padding probe is decided before the time-assembled input is built, so
 the call never holds more memory than `off`. `probe_stats()` (from
 `wan_vae_fastpath`) counts recorded verdicts and declined probes.
 
+Where the backend adds a convolution's bias in a separate pass after rounding
+(CUDA; see `_may_defer_conv_bias`), a probe convolves without the bias: each
+formulation's output is then its bias-free output plus the same bias, so a
+bias-free verdict holds for any bias. Bias-free verdicts are shared within one
+installation by convolutions of the same geometry (type, weight shape, stride,
+padding, dilation, groups, input shape and strides), so the repeated residual
+blocks of a decoder stage probe a shape once instead of once per module. The
+shared cache is bounded and released with the installation. Where the bias is
+added inside the accumulator (XPU `lossless`), each convolution still probes
+with its own bias. A reused verdict is not counted again by `probe_stats()`.
+
 Measured on one Intel Arc Pro B70 (bf16, real weights, a natural image encoded
 at each size and its latent decoded; median of 5 after warmup;
 `benchmarks/diffusion/bench_wan_family_vae.py`), in ms:

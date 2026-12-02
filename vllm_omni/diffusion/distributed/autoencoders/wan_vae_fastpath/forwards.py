@@ -35,6 +35,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -267,8 +268,25 @@ def _deferred_conv_bias(conv: nn.Module, output: torch.Tensor) -> torch.Tensor |
     return None if conv.bias is None else conv.bias.to(dtype=output.dtype)
 
 
+def _probe_bias(conv: nn.Module, bias: torch.Tensor | None) -> torch.Tensor | None:
+    """The bias a first-use probe convolves with.
+
+    Where the bias may be deferred (:func:`_may_defer_conv_bias`), each formulation's output is its bias-free
+    output plus ``bias`` in a separate pass, so a bias-free match holds for every bias. A real bias can only
+    hide a mismatch by rounding both sides to the same value, so the probe leaves it out. Where the backend adds
+    the bias inside the accumulator, the probe keeps it.
+    """
+    if bias is None or _may_defer_conv_bias(conv, conv.weight):  # only the weight's device is read
+        return None
+    return bias
+
+
 # Each cache retains at most this many verdicts per live convolution module.
 _MAX_VERDICTS_PER_CONV = 128
+# Per installation (keyed by its FastPathConfig): verdicts of bias-free probes, shared by its convolutions of the
+# same geometry. Such a probe draws its own weight and input, so its verdict depends only on the shared key;
+# the repeated residual blocks of a stage then probe a shape once instead of once per module.
+_SHARED_VERDICTS: WeakKeyDictionary[FastPathConfig, dict[tuple, bool]] = WeakKeyDictionary()
 # Per conv module: {(x.shape, cache_frames, dtype, layout): cuDNN padding is bitwise
 # identical to a pre-padded input}. ``False`` routes that shape to the padded path.
 _SPATIAL_PAD_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKeyDictionary()
@@ -282,6 +300,39 @@ def _record_verdict(verdicts: dict[tuple, bool], key: tuple, verdict: bool) -> N
     verdicts[key] = verdict
     if len(verdicts) > _MAX_VERDICTS_PER_CONV:
         del verdicts[next(iter(verdicts))]
+
+
+def _probe_verdict(
+    conv: nn.Module,
+    kind: tuple,
+    key: tuple,
+    probe_bias: torch.Tensor | None,
+    template: torch.Tensor,
+    candidate: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    reference: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    reference_input: Callable[[torch.Tensor], torch.Tensor],
+) -> bool | None:
+    """:func:`_equal_on_random_operands`, reusing a bias-free verdict of a same-geometry conv in the installation."""
+    cfg = getattr(conv, CFG_ATTR, None)
+    shared = None if cfg is None or probe_bias is not None else _SHARED_VERDICTS.setdefault(cfg, {})
+    shared_key = (
+        kind,
+        type(conv),
+        tuple(conv.weight.shape),
+        tuple(conv.stride),
+        conv.padding,
+        tuple(conv.dilation),
+        conv.groups,
+        key,
+        tuple(template.shape),
+        template.stride(),
+    )
+    if shared is not None and shared_key in shared:
+        return shared[shared_key]
+    verdict = _equal_on_random_operands(template, conv.weight, candidate, reference, reference_input)
+    if shared is not None and verdict is not None:
+        _record_verdict(shared, shared_key, verdict)
+    return verdict
 
 
 def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -424,9 +475,11 @@ def _time_assembly_allowed(
     cfg = getattr(conv, CFG_ATTR, None)
     if key in verdicts or (cfg is not None and cfg.channels_last and not cfg.verify_spatial_padding):
         return verdicts.get(key, True)
-    candidate, pad, padded = _spatial_padding_forms(conv, bias)
+    probe_bias = _probe_bias(conv, bias)
+    candidate, pad, padded = _spatial_padding_forms(conv, probe_bias)
     template = _assembly_template(x, history, conv._padding[4] + x.shape[2], channels_last=channels_last)
-    verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pad)
+    kind = ("spatial_padding", conv._padding)
+    verdict = _probe_verdict(conv, kind, key, probe_bias, template, candidate, padded, pad)
     if verdict is None:
         _log_probe_skipped(conv, x)
         return False
@@ -527,7 +580,10 @@ def _conv_with_spatial_padding(
     verdict = verdicts.get(key)
     if verdict is None:
         # The decoder's callers probe before assembling (``_time_assembly_allowed``); this is for direct use.
-        verdict = _equal_on_random_operands(assembled, conv.weight, candidate, padded, pad)
+        probe_bias = _probe_bias(conv, bias)
+        probe_candidate, _, probe_padded = _spatial_padding_forms(conv, probe_bias)
+        kind = ("spatial_padding", conv._padding)
+        verdict = _probe_verdict(conv, kind, key, probe_bias, assembled, probe_candidate, probe_padded, pad)
         if verdict is None:
             _log_probe_skipped(conv, assembled)
             return padded(pad(assembled), conv.weight)
@@ -815,12 +871,12 @@ def _run_conv_out_channels_last(
     if not verdicts.get(key, True):
         return None
 
-    def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv3d(x, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups).contiguous()
+    def candidate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = conv.bias) -> torch.Tensor:
+        return F.conv3d(x, weight, bias, conv.stride, conv.padding, conv.dilation, conv.groups).contiguous()
 
-    def channels_first(x_contiguous: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def channels_first(x_contiguous: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         # The channels-first path convolves exactly this tensor in NCDHW layout.
-        return F.conv3d(x_contiguous, weight, conv.bias, conv.stride, conv.padding, conv.dilation, conv.groups)
+        return F.conv3d(x_contiguous, weight, bias, conv.stride, conv.padding, conv.dilation, conv.groups)
 
     if key not in verdicts:
         # Probe on a template before assembling: a declined or failed probe leaves nothing to free and takes
@@ -828,7 +884,18 @@ def _run_conv_out_channels_last(
         template = _assembly_template(
             x, payload, conv._padding[4] + x.shape[2], (conv._padding[2], conv._padding[0]), channels_last=True
         )
-        verdict = _equal_on_random_operands(template, conv.weight, candidate, channels_first, lambda t: t.contiguous())
+        probe_bias = _probe_bias(conv, conv.bias)
+        kind = ("conv_out_layout", conv._padding)
+        verdict = _probe_verdict(
+            conv,
+            kind,
+            key,
+            probe_bias,
+            template,
+            partial(candidate, bias=probe_bias),
+            partial(channels_first, bias=probe_bias),
+            lambda t: t.contiguous(),
+        )
         if verdict is None:
             _log_probe_skipped(conv, x)
             return None
@@ -1261,14 +1328,14 @@ def _conv2d_with_padding(conv: nn.Conv2d, frame: torch.Tensor, pad: tuple[int, i
     """
     top, left = pad
 
-    def candidate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(x, weight, conv.bias, conv.stride, (top, left), conv.dilation, conv.groups)
+    def candidate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = conv.bias) -> torch.Tensor:
+        return F.conv2d(x, weight, bias, conv.stride, (top, left), conv.dilation, conv.groups)
 
     def pre_pad(x: torch.Tensor) -> torch.Tensor:
         return F.pad(x, (left, left, top, top))
 
-    def padded(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        return F.conv2d(x, weight, conv.bias, conv.stride, 0, conv.dilation, conv.groups)
+    def padded(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = conv.bias) -> torch.Tensor:
+        return F.conv2d(x, weight, bias, conv.stride, 0, conv.dilation, conv.groups)
 
     if not verify:
         return candidate(frame, conv.weight)
@@ -1279,7 +1346,10 @@ def _conv2d_with_padding(conv: nn.Conv2d, frame: torch.Tensor, pad: tuple[int, i
         # Probe a template, like the Conv3d paths: the probe never holds scratch sized from a live input, and a
         # declined probe falls back to the reference formulation (``frame`` plus one padded copy, as ``off`` does).
         template = torch.empty_strided(frame.shape, frame.stride(), dtype=frame.dtype, device="meta")
-        verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pre_pad)
+        probe_bias = _probe_bias(conv, conv.bias)
+        kind = ("conv2d_padding", pad)
+        probe_candidate, probe_padded = partial(candidate, bias=probe_bias), partial(padded, bias=probe_bias)
+        verdict = _probe_verdict(conv, kind, key, probe_bias, template, probe_candidate, probe_padded, pre_pad)
         if verdict is None:
             _log_probe_skipped(conv, frame)
             return padded(pre_pad(frame), conv.weight)
